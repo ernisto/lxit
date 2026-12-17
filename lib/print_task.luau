@@ -48,7 +48,7 @@ local last_owner: owner?
 -- describe
 local function describe(value: any): string
 	return if type(value) == 'function'
-		then debug.info(value, 'n') or 'fn'
+		then (debug.info(value, 'n') or '') ~= '' and debug.info(value, 'n') or 'fn'
 		elseif type(value) == 'table' then '{...}'
 		else tostring(value)
 end
