@@ -27,7 +27,7 @@ local function await_watch_new_paths(observer: watcher.watcher)
 end
 
 -- reruns forever on change to any depends path seen
-local function await_watch(rerun: () -> ())
+local function await_watch(rerun: () -> ...any)
 	if flags.dry_run then return rerun() end
 
 	local changed = true

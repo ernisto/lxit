@@ -10,7 +10,7 @@ local POLL_SECONDS = 0.05
 
 export type task_fn = (...any) -> ...any
 export type task_job = { kind: 'task', fn: task_fn, args: { n: number, [number]: any } }
-export type step_job = { kind: 'step', signature: string, label: string, perform: () -> () }
+export type step_job = { kind: 'step', signature: string, label: string, perform: () -> ...any }
 
 type stale = { kind: 'stale', key: string, signature: string, newest: number }
 type decision = { kind: 'pending' } | { kind: 'uncached' } | { kind: 'fresh', key: string } | stale

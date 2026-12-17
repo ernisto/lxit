@@ -200,7 +200,7 @@ end
 
 local function module_require(from: string): (spec: string) -> any
 	return function(spec)
-		if not (spec:match '^%.%.?/' or spec:match '^@self/') then return require(spec :: any) end
+		if not (spec:match '^%.%.?/' or spec:match '^@self/') then return (require :: any)(spec) end
 		return await_load(await_resolve(from, spec))
 	end
 end
