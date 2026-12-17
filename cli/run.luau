@@ -17,7 +17,7 @@ local RESET = '\27[0m'
 local ENTRY = 'lxit'
 local TASKS_PATH = 'tasks.luau'
 
-type tasks = { [string]: x.task_fn }
+type tasks = { [string]: (...any) -> x.job }
 type command = 'run' | 'watch'
 type row = { label: string, args: string?, description: string }
 
@@ -151,12 +151,11 @@ local function await_cli(tasks: tasks)
 	if command ~= 'run' and command ~= 'watch' then await_fail(tasks, `unknown command: {command}`) end
 	if not name then await_fail(tasks, `{command} needs a task`) end
 
-	local fn = tasks[name] or await_fail(tasks, `unknown task: {name}`)
-	local args = { table.unpack(x.flags.args, 3) }
+	local make = tasks[name] or await_fail(tasks, `unknown task: {name}`)
+	local job = make(table.unpack(x.flags.args, 3))
+	if (command :: command) == 'watch' then job = x.watch(job) end
 
-	if (command :: command) == 'watch' then return x.watch(fn, table.unpack(args)) end
-
-	local ok, err = pcall(x.run :: any, fn, table.unpack(args))
+	local ok, err = pcall(x.run, job)
 	if ok then return end
 
 	if not print_task.was_reported(err) then print(env.redact(`{RED}{err}{RESET}`)) end

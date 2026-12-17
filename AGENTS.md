@@ -6,13 +6,13 @@ Tech details for working on lxit itself. Usage (CLI, `lxit` API, bins) lives in 
 
 No shared types module: each type lives with its owner (`lib/init` re-exports `env`/`args`/`cmd`/`task_fn`). One job per file; each talks to few lxit modules (arrow = requires). No setup/init fns: flags parse argv at require; env loads lazily on first read (modules cannot yield at require time). Public API: `lib/init` injected as the `lxit` global into `tasks.luau` (`cli/run` loads it via `luau.load` with its own env — lute `_G` is readonly, so modules it requires don't get it); typed by `lxit.d.luau` (keep in sync with `lib/init`).
 
-- `cli/run.luau` — entry (compiled to the `lxit` binary): dispatch task, `run`/`watch` commands, print help (ro-sync/clap style: bold yellow headers, green padded first column, dim descriptions; env vars colored by `utils/env` presence). → `lib`, `cli/analyze`, `utils/env`
+- `cli/run.luau` — entry (compiled to the `lxit` binary): load `tasks.luau` + the modules it requires by relative/`@self` path with the `lxit` global (own resolver: `./` from an `init.luau` is its folder's parent, `@self/` its folder), dispatch task job, `run`/`watch` commands, print help (ro-sync/clap style: bold yellow headers, green padded first column, dim descriptions; env vars colored by `utils/env` presence). → `lib`, `cli/analyze`, `utils/env`
 - `cli/analyze.luau` — static analysis of `tasks.luau` via `@std/syntax`; returns data only (`{ params: { name, choices?, optional }, env: { name, kind, optional }, doc }` per task, no colors); `doc` = comment trivia directly above the `local` keyword. AST nodes typed `any`: lute's typedefs use `read` props the old solver can't index. → none
-- `lib/init.luau` — public `lxit` API facade (`flags` for the cli). → `binary`, `flags`, `print_task`, `task_graph`, `watch`, `utils/env`
+- `lib/init.luau` — public `lxit` API facade: job constructors (`task`, `fetch`, `watch`), `run`/`depends` dispatch + parallel branches (`flags` for the cli). → `binary`, `flags`, `print_task`, `task_graph`, `watch`, `utils/env`
 - `lib/flags.luau` — argv flags (`-f`/`--force`, `--dry-run`, `-y`/`--yes`) + remaining `args` (command, task, task args), frozen. → none
-- `lib/task_graph.luau` — task nodes (owns `node`/`task_fn` types), freshness, steps, `depends`/`outputs`, parallel branches; no formatting. → `flags`, `print_task`, `utils/glob`
+- `lib/task_graph.luau` — task nodes (owns `node`/`task_fn`/`task_job`/`step_job` types; task names via `debug.info` or the `local <name> =` source line), freshness (decided at `outputs`, which throws a skip sentinel when fresh/dry; a child under a stale node starts dirty; `made` = outputs of a node + its children, for `depends(job)`), steps, `depends`/`outputs`, parallel branches; no formatting. → `flags`, `print_task`, `utils/glob`
 - `lib/print_task.luau` — all call-tree printing (takes a structural `owner` = `{ call, depth, parent }`, so it needs no task_graph types): call descriptions, lazy headers (printed at a node's first step: dim `·` fresh + steps hidden, else yellow `~`; ancestors first), step marks (`fresh`/`dry`/`run`), per-branch buffers (a `run` step flushes); lines go through `env.redact`. → `utils/env`
-- `lib/watch.luau` — task rerun loop on change; flushes its branch buffer after each rerun. → `flags`, `print_task`, `task_graph`, `utils/watch`
+- `lib/watch.luau` — rerun loop (takes a closure) on change; flushes its branch buffer after each rerun. → `flags`, `print_task`, `task_graph`, `utils/watch`
 - `lib/binary/init.luau` — bin objects, argv, exec; owns `args`/`cmd<A>` types. → `resolve`, `spec`, `task_graph`, `utils/env`
 - `lib/binary/spec.luau` — `owner/repo[@version]` parsing. → none
 - `lib/binary/storage.luau` — rokit tool-storage lookup (list installed versions) + store. → `spec`, `utils/version`
@@ -31,7 +31,7 @@ General purpose, no lxit deps (`utils/`):
 ## Freshness
 
 - Node key `{name}:{outputs or depends}`; `running[key]` serializes same-key nodes across parallel branches (second waits, then sees fresh).
-- Decided lazily at a node's first step: scan depends (recursive mtime, globs = newest match), then outputs (oldest of each output's newest mtime).
+- Decided at `outputs` (else lazily at a node's first step): scan depends (recursive mtime, globs = newest match), then outputs (oldest of each output's newest mtime). Signature = the node's call text (at `outputs`) or its first step's argv.
 - In-process memory `runs[key] = { newest, signature }`: newest depends mtime seen at decision + first step's argv. Avoids wall-clock compares (`os.time` is whole seconds, `@std/time` is monotonic).
 - A child with outputs that reran marks all ancestors dirty.
 - Dry run: missing depends count as stale (a sibling's output never got made), no memory recorded.
@@ -43,7 +43,7 @@ Lazy, inside the step's perform (tree already flushed, so prompts land in order)
 
 ## Typing
 
-- `lxit.run` / `lxit.bind` / `lxit.call` are fixed-arity generics (max 3 args): variadic generics widen string literals and break arg autocomplete.
+- `lxit.task` keeps the fn's param types (`(A...) -> lxit_job<R...>`), so literal-union args autocomplete. `lxit_job<R...>` carries results as a read-only `() -> R...` phantom (covariant, so any job fits `lxit_job<...any>`); `run` is typed by its first job (an overload set is ambiguous to the solver).
 - Bins are metatables; the typed surface is a cast at the `lxit.bin` call site (`lxit_cmd<A>` global type).
 
 ## Lute gotchas

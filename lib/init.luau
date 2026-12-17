@@ -3,7 +3,6 @@ local env = require './utils/env'
 local flags = require '@self/flags'
 local fs = require '@std/fs'
 local net = require '@std/net'
-local print_task = require '@self/print_task'
 local task = require '@lute/task'
 local task_graph = require '@self/task_graph'
 local watch = require '@self/watch'
@@ -15,57 +14,53 @@ export type env = env.values
 export type args = bin.args
 export type cmd<A> = bin.cmd<A>
 export type task_fn = task_graph.task_fn
+type watch_job = { kind: 'watch', jobs: { job } }
+export type job = task_graph.task_job | task_graph.step_job | watch_job
 
-local bound: { [any]: true } = setmetatable({}, { __mode = 'k' }) :: any
+-- jobs
+local function new_task(fn: task_fn): (...any) -> task_graph.task_job
+	return function(...)
+		return table.freeze { kind = 'task' :: 'task', fn = fn, args = table.freeze(table.pack(...)) }
+	end
+end
+
+local function fetch(url: string, path: string): task_graph.step_job
+	return table.freeze {
+		kind = 'step' :: 'step',
+		signature = url,
+		label = `GET {url}`,
+		perform = function()
+			local response = net.request(url)
+			assert(response.ok, `GET {url} -> {response.status}`)
+
+			fs.writeStringToFile(path, response.body)
+		end,
+	}
+end
+
+local function new_watch(...: job): watch_job
+	return table.freeze { kind = 'watch' :: 'watch', jobs = table.freeze { ... } }
+end
 
 -- run
-local function run(target: any, ...: any): ...any
-	if not bin.is_bin(target) then return task_graph.await_task(target, ...) end
-
-	bin.await_exec(target, ...)
-	return nil
+local function packed_jobs(...: any): { job }
+	for i = 1, select('#', ...) do
+		local job = select(i, ...)
+		assert(type(job) == 'table' and job.kind, `expected a job, got {typeof(job)} (call the task/bin to make one)`)
+	end
+	return { ... }
 end
 
--- a cached step, unlike run(fn) which opens a task node; returns fn's results, nothing when skipped (fresh, dry)
-local function call(fn: task_graph.task_fn, ...: any): ...any
-	local args = table.pack(...)
-	local text = print_task.describe_call(debug.info(fn, 'n') or 'fn', ...)
-
-	local results
-	task_graph.await_step(text, text, function()
-		results = table.pack(fn(table.unpack(args, 1, args.n)))
-	end)
-
-	if not results then return end
-	return table.unpack(results, 1, results.n)
-end
-
-local function fetch(url: string, path: string)
-	task_graph.await_step(url, `GET {url}`, function()
-		local response = net.request(url)
-		assert(response.ok, `GET {url} -> {response.status}`)
-
-		fs.writeStringToFile(path, response.body)
-	end)
-end
-
-local function bind(target: any, ...: any): any
-	local entry = table.freeze { target, ... }
-	bound[entry] = true
-	return entry
-end
-
-local function all(...: any): ...any
-	local entries = { ... }
+-- each job in its own branch; returns each job's first result in order, first failure rethrown after all finish
+local function await_parallel(jobs: { job }, perform: (job: any) -> ...any): { any }
 	local results = {}
-	local pending = #entries
+	if #jobs == 1 then return { perform(jobs[1]) } end
+
+	local pending = #jobs
 	local failure: string?
-
-	for i, entry in entries do
-		local packed = if bound[entry] then entry else { entry }
-
+	for i, job in jobs do
 		task_graph.spawn_branch(function()
-			local ok, result = pcall(run, table.unpack(packed))
+			local ok, result = pcall(perform, job)
 			if ok then results[i] = result end
 
 			if not ok and not failure then failure = tostring(result) end
@@ -78,20 +73,55 @@ local function all(...: any): ...any
 	end
 
 	if failure then error(failure, 0) end
-	return table.unpack(results, 1, #entries)
+	return results
+end
+
+local run: (...job) -> ...any
+
+local function await_job(job: job): ...any
+	if job.kind == 'task' then return task_graph.await_task(job) end
+	if job.kind == 'step' then return task_graph.await_step(job) end
+
+	watch(function()
+		run(table.unpack(job.jobs))
+	end)
+	return nil
+end
+
+-- one job: its results; more: run in parallel, each one's first result
+function run(...: job): ...any
+	local jobs = packed_jobs(...)
+	if #jobs == 1 then return await_job(jobs[1]) end
+	return table.unpack(await_parallel(jobs, await_job), 1, #jobs)
+end
+
+-- paths, plus task jobs run in parallel whose outputs (theirs and their children's) become depends; returns each job's first result
+local function depends(...: string | job): ...any
+	local paths, jobs = {}, {}
+	for _, item in { ... } do
+		table.insert(if type(item) == 'string' then paths else jobs, item)
+	end
+	task_graph.depends(table.unpack(paths))
+
+	local results = await_parallel(packed_jobs(table.unpack(jobs)), function(job: job)
+		assert(job.kind == 'task', 'lxit.depends takes paths and task jobs')
+
+		local made, result = task_graph.await_prerequisite(job)
+		task_graph.depends(table.unpack(made))
+		return result
+	end)
+	return table.unpack(results, 1, #jobs)
 end
 
 -- module
 return table.freeze {
 	bin = bin.bin,
-	all = all,
-	run = (run :: any) :: <A, B, C, R...>(target: (A, B, C) -> R..., a: A?, b: B?, c: C?) -> R...,
-	call = (call :: any) :: <A, B, C>(fn: (A, B, C) -> ...any, a: A?, b: B?, c: C?) -> (),
-	bind = (bind :: any) :: <A, B, C>(target: (A, B, C) -> ...any, a: A?, b: B?, c: C?) -> any,
-	depends = task_graph.depends,
+	task = new_task,
+	run = run,
+	depends = depends,
 	outputs = task_graph.await_outputs,
 	fetch = fetch,
-	watch = watch,
+	watch = new_watch,
 	env = table.freeze { string = env.string, number = env.number, bool = env.bool, secret = env.secret },
 	flags = flags,
 }

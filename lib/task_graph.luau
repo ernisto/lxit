@@ -9,6 +9,8 @@ local print_task = require './print_task'
 local POLL_SECONDS = 0.05
 
 export type task_fn = (...any) -> ...any
+export type task_job = { kind: 'task', fn: task_fn, args: { n: number, [number]: any } }
+export type step_job = { kind: 'step', signature: string, label: string, perform: () -> () }
 
 type stale = { kind: 'stale', key: string, signature: string, newest: number }
 type decision = { kind: 'pending' } | { kind: 'uncached' } | { kind: 'fresh', key: string } | stale
@@ -23,6 +25,8 @@ export type node = {
 	depth: number,
 	depends: { string },
 	outputs: { string },
+	-- own outputs + every finished child's: what a `depends(job)` caller depends on
+	made: { string },
 	dirty: boolean,
 	deciding: boolean?,
 	decision: decision,
@@ -35,6 +39,9 @@ local watched: { [string]: watch_target } = {}
 local produced: { [string]: true } = {}
 -- runs of this process only (watch reruns, argv changes); nothing is persisted
 local runs: { [string]: { newest: number, signature: string } } = {}
+local source_lines: { [string]: { string } } = {}
+-- thrown by `outputs` when they're fresh: the task's remaining body is skipped
+local SKIP = table.freeze {}
 
 -- freshness
 local function watch_path(path: string, pattern: string?)
@@ -137,7 +144,8 @@ local function await_decide(node: node, signature: string)
 	node.decision = if await_check_fresh(node, stale) then { kind = 'fresh', key = key } else stale
 end
 
-local function await_step(signature: string, label: string, perform: () -> ...any)
+local function await_step(job: step_job)
+	local signature, label, perform = job.signature, job.label, job.perform
 	local node = current[coroutine.running()]
 	if node and node.decision.kind == 'pending' then await_decide(node, signature) end
 	if node then print_task.print_header(node, node.decision.kind == 'fresh') end
@@ -169,6 +177,7 @@ end
 
 local function close_node(node: node)
 	release_node(node)
+	if node.parent then table.move(node.made, 1, #node.made, #node.parent.made + 1, node.parent.made) end
 	local ran = node.decision.kind ~= 'fresh' and not flags.dry_run
 	print_task.print_close(node, if ran then 'done' else nil)
 	-- a node doing its work inline (no step) never decides; still watch its depends
@@ -183,37 +192,67 @@ local function close_node(node: node)
 	runs[decision.key] = { newest = decision.newest, signature = decision.signature }
 end
 
-local function await_task(fn: task_fn, ...: any): ...any
+-- ponytail: `local x = lxit.task(function() end)` leaves fn unnamed; the name is read off its source line
+local function await_name_of(fn: task_fn): string
+	local name = debug.info(fn, 'n')
+	if name and name ~= '' then return name end
+
+	local source, line = debug.info(fn, 'sl')
+	local path = source:gsub('^[@=]', '')
+	if not source_lines[path] and fs.exists(path) then source_lines[path] = fs.readFileToString(path):split '\n' end
+
+	local text: string? = (source_lines[path] or {})[line]
+	local found = if text then text:match '^%s*local%s+([%w_]+)%s*=' else nil
+	return found
+		or error(`task at {path}:{line} has no name: define it as \`local <name> = lxit.task(function ...\``, 0)
+end
+
+-- opens a task node; a fresh `outputs` call skips the rest of its body, which then returns its outputs
+local function await_open(job: task_job): (node, { n: number, [number]: any })
 	local thread = coroutine.running()
 	local parent = current[thread]
-	local name = debug.info(fn, 'n') or error('x.run task must be a named function', 3)
+	local name = await_name_of(job.fn)
 	local node: node = {
 		name = name,
-		call = print_task.describe_call(name, ...),
+		call = print_task.describe_call(name, table.unpack(job.args, 1, job.args.n)),
 		parent = parent,
 		depth = if parent then parent.depth + 1 else 0,
 		depends = {},
 		outputs = {},
-		dirty = false,
+		made = {},
+		-- work under a stale task reruns
+		dirty = parent ~= nil and parent.decision.kind == 'stale',
 		decision = { kind = 'pending' },
 	}
 	current[thread] = node
 
-	local results = table.pack(pcall(fn, ...))
+	local results = table.pack(pcall(job.fn, table.unpack(job.args, 1, job.args.n)))
 	current[thread] = node.parent
 
-	if not results[1] then
+	if not results[1] and results[2] ~= SKIP then
 		release_node(node)
 		print_task.print_close(node, 'failed')
 		error(results[2], 0)
 	end
 
 	close_node(node)
-	return table.unpack(results, 2, results.n)
+	if not results[1] then return node, table.pack(table.unpack(node.outputs)) end
+	return node, table.pack(table.unpack(results, 2, results.n))
+end
+
+local function await_task(job: task_job): ...any
+	local _, results = await_open(job)
+	return table.unpack(results, 1, results.n)
+end
+
+-- a prerequisite: returns what it made (for the caller's depends) and its first result
+local function await_prerequisite(job: task_job): ({ string }, any)
+	local node, results = await_open(job)
+	return node.made, results[1]
 end
 
 local function get_node(): node
-	return current[coroutine.running()] or error('x.depends/x.outputs must be called inside x.run', 3)
+	return current[coroutine.running()] or error('lxit.depends/lxit.outputs must be called inside a task', 3)
 end
 
 local function depends(...: string)
@@ -239,11 +278,20 @@ local function await_outputs(...: string)
 	local node = get_node()
 	for _, path in { ... } do
 		table.insert(node.outputs, path)
+		table.insert(node.made, path)
 		produced[path] = true
 
 		local parent = path:match '^(.+)/[^/]+$'
 		if parent and not flags.dry_run then await_make_dirs(parent) end
 	end
+
+	if node.decision.kind == 'pending' then await_decide(node, node.call) end
+	local fresh = node.decision.kind == 'fresh'
+	if not fresh and not flags.dry_run then return end
+
+	print_task.print_header(node, fresh)
+	print_task.print_step(node, if fresh then 'fresh' else 'dry', table.concat(node.outputs, ' '))
+	error(SKIP, 0)
 end
 
 -- branches
@@ -268,6 +316,7 @@ return table.freeze {
 	produced = produced,
 	await_step = await_step,
 	await_task = await_task,
+	await_prerequisite = await_prerequisite,
 	depends = depends,
 	await_outputs = await_outputs,
 	spawn_branch = spawn_branch,

@@ -26,9 +26,9 @@ local function await_watch_new_paths(observer: watcher.watcher)
 	end
 end
 
-local function await_watch(fn: task_graph.task_fn, ...: any)
-	local args = table.pack(...)
-	if flags.dry_run then return task_graph.await_task(fn, table.unpack(args, 1, args.n)) end
+-- reruns forever on change to any depends path seen
+local function await_watch(rerun: () -> ())
+	if flags.dry_run then return rerun() end
 
 	local changed = true
 	local observer = watcher.new(function()
@@ -41,7 +41,7 @@ local function await_watch(fn: task_graph.task_fn, ...: any)
 		if not changed then continue end
 		changed = false
 
-		local ok, err = pcall(task_graph.await_task, fn, table.unpack(args, 1, args.n))
+		local ok, err = pcall(rerun)
 		-- fresh reruns never hit a `run` step, so nothing else flushes this branch
 		print_task.flush_buffers(coroutine.running())
 		if not ok and not print_task.was_reported(err) then print(env.redact(`{RED}{err}{RESET}`)) end

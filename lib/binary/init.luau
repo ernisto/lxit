@@ -8,7 +8,7 @@ local task_graph = require './task_graph'
 -- vars
 type child_env = env.values
 export type args = { [any]: any }
-export type cmd<A> = (args: A?, env: child_env?) -> ()
+export type cmd<A> = (args: A?, env: child_env?) -> task_graph.step_job
 type bin = { [string]: bin }
 
 local argv_of: { [bin]: { string } } = setmetatable({}, { __mode = 'k' }) :: any
@@ -50,12 +50,12 @@ local function to_argv(prefix: { string }, args: args?): { string }
 end
 
 -- exec
-local function await_exec(target: bin, args: args?, extra_env: child_env?)
+local function command(target: bin, args: args?, extra_env: child_env?): task_graph.step_job
 	local target_spec = spec_of[target]
 	local argv = to_argv(argv_of[target], args)
 	local text = table.concat(argv, ' ')
 
-	task_graph.await_step(`{target_spec.id} {text}`, `{target_spec.repo} {text}`, function()
+	local function perform()
 		local base_env = env.await_values()
 		local child_env = table.clone(base_env)
 		for key, value in extra_env or {} :: child_env do
@@ -65,14 +65,21 @@ local function await_exec(target: bin, args: args?, extra_env: child_env?)
 		local command = { resolve.await_resolve_bin(target_spec, base_env.GITHUB_TOKEN), table.unpack(argv) }
 		local result = process.run(command, { stdio = 'inherit', env = child_env })
 		assert(result.ok, `{target_spec.repo} exited with {result.exitcode}`)
-	end)
+	end
+
+	return table.freeze {
+		kind = 'step' :: 'step',
+		signature = `{target_spec.id} {text}`,
+		label = `{target_spec.repo} {text}`,
+		perform = perform,
+	}
 end
 
 -- bins
 local make_bin: (spec: ref.ref, argv: { string }) -> bin
 
 local bin_meta = table.freeze {
-	__call = await_exec,
+	__call = command,
 	__index = function(self: bin, sub: string): bin
 		local argv = table.clone(argv_of[self])
 		table.insert(argv, sub)
@@ -96,13 +103,7 @@ local function bin(id: string): any
 	return new
 end
 
-local function is_bin(value: any): boolean
-	return argv_of[value] ~= nil
-end
-
 -- module
 return table.freeze {
 	bin = bin,
-	is_bin = is_bin,
-	await_exec = await_exec,
 }

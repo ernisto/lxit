@@ -1,11 +1,11 @@
 ---
 name: lxit
-description: Write and run lxit tasks (lute task runner binary, ernisto/lxit) — task fns in tasks.luau, lxit.run/lxit.call/lxit.all/lxit.bind/lxit.depends/lxit.outputs/lxit.fetch/lxit.watch, typed bins via lxit.bin, caching, dry-run, tool resolution. Use when editing tasks.luau or bin types.
+description: Write and run lxit tasks (lute task runner binary, ernisto/lxit) — tasks (lxit.task) in tasks.luau, jobs, lxit.run/lxit.depends/lxit.outputs/lxit.fetch/lxit.watch, typed bins via lxit.bin, caching, dry-run, tool resolution. Use when editing tasks.luau or bin types.
 ---
 
 # lxit
 
-Task runner on lute, shipped as a compiled binary (`lxit = "ernisto/lxit@<version>"` in rokit/aftman). Tasks are plain named functions returned in a table from `tasks.luau` in the working directory.
+Task runner on lute, shipped as a compiled binary (`lxit = "ernisto/lxit@<version>"` in rokit/aftman). Tasks (`lxit.task(fn)`) are returned in a table from `tasks.luau` in the working directory.
 
 ## CLI
 
@@ -19,21 +19,23 @@ Task runner on lute, shipped as a compiled binary (`lxit = "ernisto/lxit@<versio
 
 ## API
 
-`tasks.luau` runs with the `lxit` global (modules it requires don't see it); alias fns as locals: `run`, `call`, `all`, `bind`, `depends`, `outputs`, `fetch`, `watch`, `env`. Types: `lxit.d.luau` release asset, e.g. luau-lsp `definitionFiles: { "lxit": "https://github.com/ernisto/lxit/releases/latest/download/lxit.d.luau" }`.
+`tasks.luau` and every module it requires by relative / `@self` path run with the `lxit` global (lxit loads them itself: no require cycles, no `.luaurc` aliases; other requires like `@std/*` go to lute); alias fns as locals: `task`, `run`, `depends`, `outputs`, `fetch`, `watch`, `env`. Types: `lxit.d.luau` release asset, e.g. luau-lsp `definitionFiles: { "lxit": "https://github.com/ernisto/lxit/releases/latest/download/lxit.d.luau" }`.
 
-- `lxit.run(task_fn, ...)` opens a task node (fn must be named — the name keys freshness), returns the fn's results.
-- `lxit.run(bin.sub.cmd, args, env?)` runs a command step. `args` table: positional entries + `key = value` → `--key value` (`_`→`-`, 1-char → `-k`, `true` → bare flag, `false`/nil skipped, array → repeated flag); flags go before positionals.
-- `lxit.call(fn, ...)` runs a Luau fn as a cached step and returns its results; a skipped step (fresh task, dry run) returns nothing, which is safe to chain into later `call`s since they skip too.
-- `lxit.fetch(url, path)` download step.
+Everything runnable is a **job**, made by calling something and run by `lxit.run`:
+
+- `lxit.task(fn)` → fn making task jobs: `local build = lxit.task(function(place: string?) ... end)`, `build('start')` is a job. The task's name keys freshness: `debug.info` name (`lxit.task(local_fn)`), else read off its source line `local <name> = lxit.task(function`. Make every fn a task that tasks call.
+- `bin.sub.cmd(args, env?)` → command job (a step of the running task). `args` table: positional entries + `key = value` → `--key value` (`_`→`-`, 1-char → `-k`, `true` → bare flag, `false`/nil skipped, array → repeated flag); flags go before positionals.
+- `lxit.fetch(url, path)` → download job (a step).
+- `lxit.watch(job, ...)` → job rerunning the jobs forever on change to any depends path seen (dry run: once).
+- `lxit.run(job, ...)` one job: returns its results; more: runs them in parallel, returns each one's first result in order, first failure rethrown after all finish. Same task + paths in two branches runs once.
 - `lxit.env.string(name, default?)` / `lxit.env.number(...)` / `lxit.env.bool(...)` (`true|false|1|0|yes|no`) read env inside tasks; no default → required, missing/empty errors loud. Use the paren form `env.string('X', d)` for defaults so the task list sees it. `lxit.env.secret.string(name, default?)` reads like `string` but masks the value as `***` in everything lxit prints (call tree, errors) — not child process stdio, so still pass secrets to commands as child env (3rd `lxit.run` arg), never as flags.
-- `lxit.depends(...)` / `lxit.outputs(...)` declare the current node's inputs/outputs (`outputs` creates parent dirs). `depends` takes globs too (`'places/**/*.luau'`, `'{client,server}/*.luau'`; `*`/`?` within a segment, `**` across): mtime is the newest match, watch mode only reacts to matching files (plus new dirs under the glob). Must be inside a task node.
-- `lxit.all(fn, lxit.bind(fn, ...), ...)` runs entries in parallel, returns each entry's first result in order; first failure rethrown after all finish. Same task + paths in two branches runs once.
-- `lxit.watch(fn, ...)` reruns fn forever on change.
-- `lxit.run` / `lxit.bind` / `lxit.call` take at most 3 args after the target.
+- `lxit.depends(...)` / `lxit.outputs(...)` declare the current task's inputs/outputs (`outputs` creates parent dirs). `depends` also takes task jobs: prerequisites run in parallel, everything they (and their children) output becomes an input, returns each job's first result: `local project = depends(place_project(p), 'src')`. `depends` takes globs too (`'places/**/*.luau'`, `'{client,server}/*.luau'`; `*`/`?` within a segment, `**` across): mtime is the newest match, watch mode only reacts to matching files (plus new dirs under the glob). Must be inside a task node.
+- Order inside a task: `depends` (incl. prerequisite jobs), then `outputs`, then the work. `outputs` decides freshness: fresh (or dry run) → the rest of the task body is skipped and the task returns its outputs, so plain Luau work after `outputs` is cached too. Return the output path from such tasks so callers get it either way.
+- Modules expose tasks that declare their own depends/outputs (e.g. a `rojo_build(args)` task doing `depends(args[1]) outputs(args.output) run(rojo.build(args))`); tasks run under a stale task rerun.
 
 ## Caching
 
-Nothing is persisted. A task's steps skip (make-style) when not `--force`, all outputs exist, every output is at least as new as every depends path, and no child task with outputs reran. Within one process (watch, shared tasks) a rerun also needs unchanged command args. Tasks without outputs always run on a fresh invocation. A command that leaves its outputs untouched (e.g. `pesde install` with an unchanged lock) reruns until an output gets newer.
+Nothing is persisted. A task with outputs skips its remaining body at `outputs`; a task without them skips its steps (make-style) — when not `--force`, not under a stale task, all outputs exist, every output is at least as new as every depends path, and no child task with outputs reran. Within one process (watch, shared tasks) a rerun also needs unchanged command args. Tasks without outputs always run on a fresh invocation. A command that leaves its outputs untouched (e.g. `pesde install` with an unchanged lock) reruns until an output gets newer.
 
 ## Output
 
