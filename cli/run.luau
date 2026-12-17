@@ -163,7 +163,56 @@ local function await_cli(tasks: tasks)
 	process.exit(1)
 end
 
+-- modules
+-- ponytail: lute _G is readonly, so tasks.luau and every module it requires by relative/@self path load with their
+-- own env holding `lxit` (no cycles, no .luaurc aliases); other requires (@std, @lute) go to lute's require
+local loaded: { [string]: any } = {}
+local await_load: (path: string) -> any
+
+local function join(base: string, relative: string): string
+	local parts = {}
+	for segment in (`{base}/{relative}`):gmatch '[^/]+' do
+		if segment == '..' and #parts > 0 and parts[#parts] ~= '..' then
+			table.remove(parts)
+		elseif segment ~= '.' then
+			table.insert(parts, segment)
+		end
+	end
+	return table.concat(parts, '/')
+end
+
+local function parent_dir(path: string): string
+	return path:match '^(.*)/[^/]*$' or '.'
+end
+
+local function await_resolve(from: string, spec: string): string
+	local dir = parent_dir(from)
+	local is_init = from:match '^init%.luau$' or from:match '/init%.luau$'
+	local self_relative = spec:match '^@self/(.*)$'
+	-- `./` in an init.luau is relative to its folder's parent, `@self/` to its folder
+	local base = if self_relative or not is_init then dir else parent_dir(dir)
+	local path = join(base, self_relative or spec)
+
+	for _, candidate in { `{path}.luau`, `{path}/init.luau`, path } do
+		if fs.exists(candidate) and fs.metadata(candidate).type == 'file' then return candidate end
+	end
+	error(`cannot require '{spec}' from {from}: no {path}.luau or {path}/init.luau`, 0)
+end
+
+local function module_require(from: string): (spec: string) -> any
+	return function(spec)
+		if not (spec:match '^%.%.?/' or spec:match '^@self/') then return require(spec :: any) end
+		return await_load(await_resolve(from, spec))
+	end
+end
+
+function await_load(path: string): any
+	if loaded[path] == nil then
+		local module_env = setmetatable({ lxit = x, require = module_require(path) }, { __index = _G })
+		loaded[path] = luau.load(luau.compile(fs.readFileToString(path)), path, module_env :: any)()
+	end
+	return loaded[path]
+end
+
 -- run
--- ponytail: lute _G is readonly, so tasks.luau is loaded with its own env; modules it requires don't see `lxit`
-local tasks_env = setmetatable({ lxit = x }, { __index = _G })
-await_cli(luau.load(luau.compile(fs.readFileToString(TASKS_PATH)), TASKS_PATH, tasks_env :: any)())
+await_cli(await_load(TASKS_PATH))
