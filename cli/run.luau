@@ -1,5 +1,6 @@
 local fs = require '@std/fs'
 local luau = require '@std/luau'
+local path = require '@std/path'
 local process = require '@std/process'
 
 local analyze = require './analyze'
@@ -163,8 +164,10 @@ local function await_cli(tasks: tasks)
 end
 
 -- modules
--- ponytail: lute _G is readonly, so tasks.luau and every module it requires by relative/@self path load with their
--- own env holding `lxit` (no cycles, no .luaurc aliases); other requires (@std, @lute) go to lute's require
+-- ponytail: lute _G is readonly, so tasks.luau and every module it requires by relative, @self or config alias path
+-- load with their own env holding `lxit` (no cycles); other requires (@std, @lute, unresolved aliases) go to lute's
+-- require. A relative alias is taken from the project root (cwd), where lxit runs.
+local RUNTIME_ALIASES = table.freeze { std = true, lute = true }
 local loaded: { [string]: any } = {}
 local await_load: (path: string) -> any
 
@@ -184,6 +187,29 @@ local function parent_dir(path: string): string
 	return path:match '^(.*)/[^/]*$' or '.'
 end
 
+local function find_module(path: string): string?
+	for _, candidate in { `{path}.luau`, `{path}/init.luau`, path } do
+		if fs.exists(candidate) and fs.metadata(candidate).type == 'file' then return candidate end
+	end
+	return nil
+end
+
+-- `@name/rest` through the .luaurc / .config.luau aliases `from` sees, if `name` points to files on disk; @std and
+-- @lute are the runtime's own (their aliases only point type checkers at typedefs)
+local function try_resolve_alias(from: string, spec: string): string?
+	local name, rest = spec:match '^@([^/]+)/?(.*)$'
+	if not name or RUNTIME_ALIASES[name:lower()] then return nil end
+
+	-- old solver (luau-lsp) can't read `read` properties of the typedef
+	local aliases: { [string]: { value: string } } = (luau.resolveConfig(from) :: any).aliases
+	local alias = aliases[name:lower()]
+	if not alias or alias.value:match '^@' then return nil end
+
+	local home = alias.value:match '^~/(.*)$'
+	local root = if home then `{path.format(process.homedir())}/{home}` else alias.value
+	return find_module(if rest ~= '' then `{root}/{rest}` else root)
+end
+
 local function await_resolve(from: string, spec: string): string
 	local dir = parent_dir(from)
 	local is_init = from:match '^init%.luau$' or from:match '/init%.luau$'
@@ -191,17 +217,14 @@ local function await_resolve(from: string, spec: string): string
 	-- `./` in an init.luau is relative to its folder's parent, `@self/` to its folder
 	local base = if self_relative or not is_init then dir else parent_dir(dir)
 	local path = join(base, self_relative or spec)
-
-	for _, candidate in { `{path}.luau`, `{path}/init.luau`, path } do
-		if fs.exists(candidate) and fs.metadata(candidate).type == 'file' then return candidate end
-	end
-	error(`cannot require '{spec}' from {from}: no {path}.luau or {path}/init.luau`, 0)
+	return find_module(path) or error(`cannot require '{spec}' from {from}: no {path}.luau or {path}/init.luau`, 0)
 end
 
 local function module_require(from: string): (spec: string) -> any
 	return function(spec)
-		if not (spec:match '^%.%.?/' or spec:match '^@self/') then return (require :: any)(spec) end
-		return await_load(await_resolve(from, spec))
+		if spec:match '^%.%.?/' or spec:match '^@self/' then return await_load(await_resolve(from, spec)) end
+		local aliased = try_resolve_alias(from, spec)
+		return if aliased then await_load(aliased) else (require :: any)(spec)
 	end
 end
 

@@ -19,7 +19,7 @@ Task runner on lute, shipped as a compiled binary (`lxit = "ernisto/lxit@<versio
 
 ## API
 
-`tasks.luau` and every module it requires by relative / `@self` path run with the `lxit` global (lxit loads them itself: no require cycles, no `.luaurc` aliases; other requires like `@std/*` go to lute); alias fns as locals: `task`, `run`, `depends`, `outputs`, `fetch`, `watch`, `env`. Types: `lxit.d.luau` release asset, e.g. luau-lsp `definitionFiles: { "lxit": "https://github.com/ernisto/lxit/releases/latest/download/lxit.d.luau" }`.
+`tasks.luau` and every module it requires by relative / `@self` / config alias path run with the `lxit` global (lxit loads them itself: no require cycles; aliases come from `.luaurc` / `.config.luau` via `@std/luau.resolveConfig`, relative ones from the project root; `@std/*`, `@lute/*` and aliases to non-files go to lute); alias fns as locals: `task`, `run`, `depends`, `outputs`, `fetch`, `watch`, `env`. Types: `lxit.d.luau` release asset, e.g. luau-lsp `definitionFiles: { "lxit": "https://github.com/ernisto/lxit/releases/latest/download/lxit.d.luau" }`.
 
 Everything runnable is a **job**, made by calling something and run by `lxit.run`:
 
