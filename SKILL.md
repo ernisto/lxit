@@ -45,11 +45,11 @@ Call tree: per task, dim `· name(args)` when fresh (fresh children and steps hi
 
 Made in `tasks.luau`: `lxit.bin 'owner/repo[@version]' :: <type>`, with per-subcommand arg types (`lxit_cmd<{ flag: type? }>`, global type) — keep the types in a required module if long — add flags there for autocomplete. Indexing appends subcommands (`rojo.plugin.install`); dynamic subcommands typed as `{ [string]: cmd<...> }` indexers.
 
-Resolved from rokit storage `~/.rokit/tool-storage/<owner>/<repo>/<version>` (no version = newest installed). Resolution is lazy (only when a step really runs), cached per run. Missing → prompt: install from GitHub / abort, then any installed version (listed newest first). The pick lasts for this run only.
+Resolved from rokit storage `~/.rokit/tool-storage/<owner>/<repo>/<version>` (no version = newest installed). Resolution is lazy (only when a step really runs), cached per run. Missing → prompt, one keypress: install from GitHub / abort, then any installed version (listed newest first, keys 1-9). The pick lasts for this run only.
 
 ## Gotchas
 
 - Scripts used from tasks must export a function, not do work at top level (lute modules cannot yield at require time).
-- Non-console stdin (CI, pipes) → pass `--yes`.
+- Non-terminal stdin (CI, pipes) makes a missing tool an error → pass `--yes`.
 
 Internals (module map, freshness mechanics, tool install, typing notes): `AGENTS.md` in ernisto/lxit.

@@ -51,7 +51,7 @@ Lazy, inside the step's perform (tree already flushed, so prompts land in order)
 - Modules cannot yield at require time (fs calls yield) — lazy-load state; scripts used from tasks must export a function.
 - `@lute/vm` calls that yield never return; parallelism is `task.spawn` + concurrent `process.run`.
 - `fs.watch` is non-recursive (`utils/watch` registers every dir).
-- `io.input` hangs under non-console stdin pipes → `--yes`.
+- The install prompt reads one raw keypress via `@lute/tty`; non-terminal stdin errors instead (→ `--yes`).
 - Child process stdout can print before buffered tree lines when redirected.
 
 ## Release

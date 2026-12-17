@@ -1,5 +1,5 @@
-local io = require '@std/io'
 local task = require '@lute/task'
+local tty = require '@lute/tty'
 
 local flags = require '../flags'
 local install = require './install'
@@ -23,17 +23,23 @@ local resolving: { [string]: true } = {}
 local prompting = false
 
 -- prompt
-local function await_read_answer(): string
+-- one raw keypress, no Enter; nil when stdin is not a terminal (CI, pipes)
+local function await_read_key(print_options: () -> ()): string?
 	while prompting do
 		task.wait(POLL_SECONDS)
 	end
 
+	local opened, term = pcall(tty.open, 0, { raw = true })
+	if not opened then return nil end
+
 	prompting = true
-	local ok, answer = pcall(io.input, '> ')
+	print_options()
+	local ok, key = pcall(term.read, term)
+	term:close()
 	prompting = false
 
-	if not ok then error(answer, 0) end
-	return answer
+	if not ok then error(key, 0) end
+	return (key or ''):sub(1, 1):lower()
 end
 
 -- install/abort first, then every installed version, newest first
@@ -41,22 +47,24 @@ local function await_prompt_missing(target: ref, installed: { string }): missing
 	-- the tree is already flushed: resolution only runs inside a live step
 	if flags.assume_yes then return { kind = 'install' } end
 
-	print(`{YELLOW}{target.id} is not installed{RESET}`)
-	print(`  {GREEN}[i] install from GitHub{RESET}`)
-	print(`  {RED}[a] abort{RESET}`)
-	for i, version in installed do
-		print(`  [{i}] use installed {version}`)
-	end
-
-	local answer = await_read_answer():lower():match '%w+'
+	-- ponytail: single keypress picks, so only versions 1-9 are offered
+	local shown = math.min(#installed, 9)
+	local answer = await_read_key(function()
+		print(`{YELLOW}{target.id} is not installed{RESET}`)
+		print(`  {GREEN}[i] install from GitHub{RESET}`)
+		print(`  {RED}[a] abort{RESET}`)
+		for i = 1, shown do
+			print(`  [{i}] use installed {installed[i]}`)
+		end
+	end) or error(`{target.id} is not installed and stdin is not a terminal (pass --yes to install)`, 0)
 	local picked = installed[tonumber(answer) or 0]
 	local choice: missing_choice = if answer == 'i'
 		then { kind = 'install' }
 		elseif picked then { kind = 'use', version = picked }
 		else { kind = 'abort' }
 
-	-- cursor up over header + install + abort + versions + answer line, erase; sent through print to stay ordered
-	local clear = `\27[{4 + #installed}F\27[J`
+	-- cursor up over header + install + abort + versions, erase; sent through print to stay ordered
+	local clear = `\27[{3 + shown}F\27[J`
 	local repo = `{target.owner}/{target.repo}`
 	print(
 		if choice.kind == 'use'
