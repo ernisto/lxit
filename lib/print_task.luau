@@ -10,6 +10,11 @@ local GREEN = '\27[32m'
 local RED = '\27[31m'
 local BLUE = '\27[34m'
 local RESET = '\27[0m'
+-- escaped: `lute compile` drops non-ASCII source chars
+local DOT = '\u{B7}'
+local CHECK = '\u{2713}'
+local CROSS = '\u{2717}'
+local ELLIPSIS = '\u{2026}'
 
 -- only what printing needs; task_graph nodes fit it structurally
 export type owner = { call: string, depth: number, parent: any }
@@ -18,7 +23,7 @@ export type step_status = 'fresh' | 'dry' | 'run'
 export type outcome = 'done' | 'failed'
 
 local STEP_MARKS: { [step_status]: string } = table.freeze {
-	fresh = `{DIM}·`,
+	fresh = `{DIM}{DOT}`,
 	-- dry run marks what would run like a run, it just doesn't
 	dry = `{WHITE}>`,
 	run = `{WHITE}>`,
@@ -66,9 +71,9 @@ end
 -- lines
 local function header_mark(node: owner): (string, string)
 	local outcome = outcomes[node]
-	if outcome == 'failed' then return RED, '✗' end
-	if outcome == 'done' then return GREEN, '✓' end
-	if headers[node] == true then return DIM, '·' end
+	if outcome == 'failed' then return RED, CROSS end
+	if outcome == 'done' then return GREEN, CHECK end
+	if headers[node] == true then return DIM, DOT end
 	return YELLOW, '~'
 end
 
@@ -117,7 +122,7 @@ local function print_context(anchor: owner?)
 
 	for _, node in chain do
 		local _, mark = header_mark(node)
-		print(env.redact(`{string.rep(INDENT, node.depth)}{DIM}{BLUE}{mark} {node.call} …{RESET}`))
+		print(env.redact(`{string.rep(INDENT, node.depth)}{DIM}{BLUE}{mark} {node.call} {ELLIPSIS}{RESET}`))
 	end
 end
 
@@ -250,7 +255,7 @@ end
 
 local function print_failure(node: owner?, label: string, err: any)
 	local indent = string.rep(INDENT, if node then node.depth + 1 else 0)
-	emit { owner = node, header = false, text = `{indent}{RED}✗ {label}{RESET}` }
+	emit { owner = node, header = false, text = `{indent}{RED}{CROSS} {label}{RESET}` }
 	for message in tostring(err):gmatch '[^\n]+' do
 		emit { owner = node, header = false, text = `{indent}{INDENT}{RED}{message}{RESET}` }
 	end
