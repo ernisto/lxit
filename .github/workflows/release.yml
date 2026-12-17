@@ -16,6 +16,8 @@ jobs:
     if: github.event_name == 'release'
     needs: [check]
     strategy:
+      # One platform failing (e.g. no macOS runner, or no lute build for it) must not stop the others.
+      fail-fast: false
       matrix:
         include:
           - { os: windows-latest, target: windows-x86_64, exe: lxit.exe }
@@ -51,8 +53,9 @@ jobs:
           path: dist/*.zip
 
   publish_binaries:
-    if: github.event_name == 'release'
-    needs: [compile]
+    # Publishes whichever platforms compiled.
+    if: ${{ !cancelled() && github.event_name == 'release' && needs.check.result == 'success' }}
+    needs: [check, compile]
     runs-on: ubuntu-latest
     permissions:
       contents: write
