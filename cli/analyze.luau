@@ -114,10 +114,10 @@ local function collect_env(name: string, infos: { [string]: task_info }, seen: {
 	end
 end
 
--- the comment block right above a statement (no blank line between), without `--` markers
-local function doc_comment(stat: ast): string?
+-- the comment block right above a statement's first token (no blank line between), without `--` markers
+local function doc_comment(token: ast): string?
 	local lines = {}
-	local trivia = stat.modifierKeyword.leadingTrivia
+	local trivia = token.leadingTrivia
 
 	for i = #trivia, 1, -1 do
 		local item = trivia[i]
@@ -136,6 +136,25 @@ local function doc_comment(stat: ast): string?
 	return if #lines > 0 then table.concat(lines, ' ') else nil
 end
 
+-- `local function name(...)` or `local name = [lxit.]task(function(...) ... end)`
+local function task_definition(stat: ast): { binding: ast, func: ast, token: ast }?
+	if stat.tag == 'localfunction' then
+		return { binding = stat.name, func = stat.func, token = stat.modifierKeyword }
+	end
+	if stat.tag ~= 'local' or #stat.variables ~= 1 then return nil end
+
+	local call = stat.values[1]
+	if not call or call.tag ~= 'call' then return nil end
+
+	local callee = call.func
+	local is_task = (callee.tag == 'local' and callee.token.text == 'task')
+		or (callee.tag == 'indexname' and callee.index.text == 'task')
+	local func = call.arguments[1]
+	if not is_task or not func or func.tag ~= 'function' then return nil end
+
+	return { binding = stat.variables[1], func = func, token = stat.localKeyword }
+end
+
 local function await_parse(path: string): { [string]: task_info }
 	local statements = (syntax.parse(fs.readFileToString(path)) :: ast).root.statements
 	local aliases: { [string]: { string } } = {}
@@ -145,21 +164,22 @@ local function await_parse(path: string): { [string]: task_info }
 		local union = if stat.tag == 'typealias' then literal_union(stat.type) else nil
 		if union then aliases[stat.name.text] = union end
 
-		if stat.tag == 'localfunction' then
-			table.insert(functions, stat)
-			tasks_by_local[stat.name] = stat.name.name.text
+		local found = task_definition(stat)
+		if found then
+			table.insert(functions, found)
+			tasks_by_local[found.binding] = found.binding.name.text
 		end
 	end
 
 	local infos = {}
-	for _, stat in functions do
+	for _, found in functions do
 		local params = {}
-		for _, param in stat.func.parameters do
+		for _, param in found.func.parameters do
 			table.insert(params, read_param(param, aliases))
 		end
 
-		local env, refs = scan_body(stat.func, tasks_by_local)
-		infos[stat.name.name.text] = { params = params, env = env, refs = refs, doc = doc_comment(stat) }
+		local env, refs = scan_body(found.func, tasks_by_local)
+		infos[found.binding.name.text] = { params = params, env = env, refs = refs, doc = doc_comment(found.token) }
 	end
 	return infos
 end
