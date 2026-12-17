@@ -25,6 +25,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+      # rokit's install script needs unzip, gone from windows runner images
+      - if: runner.os == 'Windows'
+        run: choco install unzip --no-progress -y
       - uses: CompeyDev/setup-rokit@v0.1.2
         with:
           token: ${{ github.token }}
