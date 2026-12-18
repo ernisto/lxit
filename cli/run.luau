@@ -20,7 +20,7 @@ local TASKS_PATH = 'tasks.luau'
 
 type tasks = { [string]: (...any) -> x.job }
 type command = 'run' | 'watch'
-type row = { label: string, args: string?, description: string }
+type row = { label: string, args: string?, description: string, details: { string }? }
 
 local COMMANDS: { row } = table.freeze {
 	{ label = 'run', args = ' <TASK> [ARGS]...', description = `{DIM}run a task once{RESET}` },
@@ -54,6 +54,9 @@ local function print_rows(title: string, rows: { row })
 		local args = row.args or ''
 		local padding = string.rep(' ', width - #row.label - #args)
 		print(`  {GREEN}{row.label}{RESET}{color_punctuation(args)}{padding}  {row.description}`)
+		for _, detail in row.details or {} do
+			print(`    {detail}`)
+		end
 	end
 end
 
@@ -74,10 +77,20 @@ end
 local function format_params(params: { analyze.param }): string
 	local parts = {}
 	for _, param in params do
-		local label = if param.choices then table.concat(param.choices, ' | ') else param.name
-		table.insert(parts, `{label}{if param.optional then '?' else ''}`)
+		table.insert(parts, `{param.name}{if param.optional then '?' else ''}`)
 	end
 	return `({table.concat(parts, ', ')})`
+end
+
+-- one `- name: a | b` line (choices dim) per literal-union param
+local function format_choices(params: { analyze.param }): { string }
+	local lines = {}
+	for _, param in params do
+		if not param.choices then continue end
+
+		table.insert(lines, `{DIM}-{RESET} {param.name}{DIM}: {table.concat(param.choices, ' | ')}{RESET}`)
+	end
+	return lines
 end
 
 local function await_describe_task(signature: analyze.signature): string
@@ -124,9 +137,11 @@ local function await_print_help(tasks: tasks)
 	local task_rows, task_signatures = {}, {}
 	for _, name in names do
 		local signature = signatures[name]
-		local args = if signature and #signature.params > 0 then format_params(signature.params) else nil
+		local params = signature and #signature.params > 0 and signature.params
+		local args = params and format_params(params) or nil
+		local details = params and format_choices(params) or nil
 		local description = if signature then await_describe_task(signature) else ''
-		table.insert(task_rows, { label = name, args = args, description = description })
+		table.insert(task_rows, { label = name, args = args, description = description, details = details })
 		if signature then table.insert(task_signatures, signature) end
 	end
 

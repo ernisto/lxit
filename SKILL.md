@@ -11,7 +11,7 @@ Task runner on lute, shipped as a compiled binary (`lxit = "ernisto/lxit@<versio
 
 `lxit [-f|--force] [--dry-run] [--deep] [-y|--yes] <command> <task> [args]` — commands: `run` (once), `watch` (rerun on change to any depends path seen).
 
-- No command → help, in order: commands, options, env vars (every var any task reads, with status), tasks + args parsed from `tasks.luau` (call style: `lint(dev | lobby | match?)` — literal-union params (direct or via a type alias) show their choices, others their name, `?` = optional).
+- No command → help, in order: commands, options, env vars (every var any task reads, with status), tasks + args parsed from `tasks.luau` (call style: `lint(place?, branch?)`, `?` = optional; under it one `- branch: dev | prod` (choices dim) line per literal-union param, direct or via a type alias).
 - `--force` reruns everything. `--dry-run` runs no command/fetch/call, treats missing depends as stale, `watch` runs once. `--deep` shows children of fresh tasks. `--yes` auto-installs missing tools (needed for CI / non-console stdin).
 - Env from `.env` merged over process env, frozen; read via `lxit.env.*` (below). Commands inherit it.
 - Task description = the `--` comment block right above its `local function` (no blank line between), then `(needs env: …)`.
