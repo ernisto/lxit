@@ -54,7 +54,7 @@ local function print_rows(title: string, rows: { row })
 		local args = row.args or ''
 		local padding = string.rep(' ', width - #row.label - #args)
 		print(`  {GREEN}{row.label}{RESET}{color_punctuation(args)}{padding}  {row.description}`)
-		for _, detail in row.details or {} do
+		for _, detail in row.details or {} :: { string } do
 			print(`    {detail}`)
 		end
 	end
@@ -137,9 +137,9 @@ local function await_print_help(tasks: tasks)
 	local task_rows, task_signatures = {}, {}
 	for _, name in names do
 		local signature = signatures[name]
-		local params = signature and #signature.params > 0 and signature.params
-		local args = params and format_params(params) or nil
-		local details = params and format_choices(params) or nil
+		local params = if signature and #signature.params > 0 then signature.params else nil
+		local args = if params then format_params(params) else nil
+		local details = if params then format_choices(params) else nil
 		local description = if signature then await_describe_task(signature) else ''
 		table.insert(task_rows, { label = name, args = args, description = description, details = details })
 		if signature then table.insert(task_signatures, signature) end
