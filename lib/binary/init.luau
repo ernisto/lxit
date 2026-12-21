@@ -1,6 +1,7 @@
 local process = require '@std/process'
 
 local env = require '../utils/env'
+local exec = require './exec'
 local ref = require '@self/ref'
 local resolve = require '@self/resolve'
 local task_graph = require './task_graph'
@@ -55,7 +56,10 @@ local function command(target: bin, args: args?, extra_env: child_env?): task_gr
 	local argv = to_argv(argv_of[target], args)
 	local text = table.concat(argv, ' ')
 
-	local function perform()
+	local label = `{target_spec.repo} {text}`
+
+	-- output is captured (live: inherited, nothing captured); the exec reports itself unless read
+	local function perform(job: task_graph.step_job): exec.exec
 		local base_env = env.await_values()
 		local child_env = table.clone(base_env)
 		for key, value in extra_env or {} :: child_env do
@@ -63,15 +67,16 @@ local function command(target: bin, args: args?, extra_env: child_env?): task_gr
 		end
 
 		local command = { resolve.await_resolve_bin(target_spec, base_env.GITHUB_TOKEN), table.unpack(argv) }
-		local result = process.run(command, { stdio = 'inherit', env = child_env })
-		assert(result.ok, `{target_spec.repo} exited with {result.exitcode}`)
+		local stdio = if job.live then 'inherit' else 'default'
+		return exec.new(label, process.run(command, { stdio = stdio :: any, env = child_env }))
 	end
 
 	return table.freeze {
 		kind = 'step' :: 'step',
 		signature = `{target_spec.id} {text}`,
-		label = `{target_spec.repo} {text}`,
+		label = label,
 		perform = perform,
+		skipped = exec.new(label, { ok = true, exitcode = 0, stdout = '', stderr = '' }),
 	}
 end
 

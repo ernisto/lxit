@@ -1,6 +1,7 @@
 local fs = require '@std/fs'
 local task = require '@lute/task'
 
+local exec = require './exec'
 local flags = require './flags'
 local glob = require '../utils/glob'
 local print_task = require './print_task'
@@ -10,7 +11,15 @@ local POLL_SECONDS = 0.05
 
 export type task_fn = (...any) -> ...any
 export type task_job = { kind: 'task', fn: task_fn, args: { n: number, [number]: any } }
-export type step_job = { kind: 'step', signature: string, label: string, perform: () -> ...any }
+-- live: perform streams instead of capturing; skipped: what a fresh/dry step returns
+export type step_job = {
+	kind: 'step',
+	signature: string,
+	label: string,
+	perform: (job: step_job) -> ...any,
+	live: boolean?,
+	skipped: any?,
+}
 
 type stale = { kind: 'stale', key: string, signature: string, newest: number }
 type decision = { kind: 'pending' } | { kind: 'uncached' } | { kind: 'fresh', key: string } | stale
@@ -144,21 +153,29 @@ local function await_decide(node: node, signature: string)
 	node.decision = if await_check_fresh(node, stale) then { kind = 'fresh', key = key } else stale
 end
 
-local function await_step(job: step_job)
+local function await_step(job: step_job): ...any
 	local signature, label, perform = job.signature, job.label, job.perform
 	local node = current[coroutine.running()]
 	if node and node.decision.kind == 'pending' then await_decide(node, signature) end
 	if node then print_task.print_header(node, node.decision.kind == 'fresh') end
 
-	if node and node.decision.kind == 'fresh' then return print_task.print_step(node, 'fresh', label) end
-	if flags.dry_run then return print_task.print_step(node, 'dry', label) end
+	local fresh = node and node.decision.kind == 'fresh'
+	if fresh or flags.dry_run then
+		print_task.print_step(node, if fresh then 'fresh' else 'dry', label)
+		return job.skipped
+	end
 
 	print_task.print_step(node, 'run', label)
-	local ok, err = pcall(perform)
-	if ok then return end
+	local results = table.pack(pcall(perform, job))
+	if results[1] then
+		local exec = results[2]
+		local failed = type(exec) == 'table' and exec.ok == false
+		print_task.print_finish(node, label, if failed then `exited with {exec.exitcode}` else nil)
+		return table.unpack(results, 2, results.n)
+	end
 
-	print_task.print_failure(node, label, err)
-	error(err, 0)
+	print_task.print_failure(node, label, results[2])
+	error(results[2], 0)
 end
 
 -- nodes
@@ -178,8 +195,8 @@ end
 local function close_node(node: node)
 	release_node(node)
 	if node.parent then table.move(node.made, 1, #node.made, #node.parent.made + 1, node.parent.made) end
-	local ran = node.decision.kind ~= 'fresh' and not flags.dry_run
-	print_task.print_close(node, if ran then 'done' else nil)
+	local worked = node.decision.kind == 'stale' and not flags.dry_run
+	print_task.print_close(node, if worked then 'done' else nil)
 	-- a node doing its work inline (no step) never decides; still watch its depends
 	if node.decision.kind == 'pending' and not flags.dry_run then await_scan_depends(node) end
 
@@ -226,8 +243,12 @@ local function await_open(job: task_job): (node, { n: number, [number]: any })
 	}
 	current[thread] = node
 
-	local results = table.pack(pcall(job.fn, table.unpack(job.args, 1, job.args.n)))
+	local results: { n: number, [number]: any } = table.pack(pcall(job.fn, table.unpack(job.args, 1, job.args.n)))
 	current[thread] = node.parent
+
+	-- unread failed execs fail the task, unless it returns them to its caller
+	local reported, report_err = pcall(exec.report :: any, node, results)
+	if results[1] and not reported then results = table.pack(false, report_err) end
 
 	if not results[1] and results[2] ~= SKIP then
 		release_node(node)
@@ -249,6 +270,10 @@ end
 local function await_prerequisite(job: task_job): ({ string }, any)
 	local node, results = await_open(job)
 	return node.made, results[1]
+end
+
+local function current_node(): node?
+	return current[coroutine.running()]
 end
 
 local function get_node(): node
@@ -276,6 +301,7 @@ end
 
 local function await_outputs(...: string)
 	local node = get_node()
+	exec.report(node)
 	for _, path in { ... } do
 		table.insert(node.outputs, path)
 		table.insert(node.made, path)
@@ -296,16 +322,13 @@ end
 
 -- branches
 local function spawn_branch(body: () -> ())
-	local parent_thread = coroutine.running()
-	local parent = current[parent_thread]
+	local parent = current[coroutine.running()]
 
 	task.spawn(function()
 		local child = coroutine.running()
 		current[child] = parent
-		print_task.start_buffer(child, parent_thread)
 
 		body()
-		print_task.end_buffer(child)
 		current[child] = nil
 	end)
 end
@@ -314,6 +337,7 @@ end
 return table.freeze {
 	watched = watched,
 	produced = produced,
+	current_node = current_node,
 	await_step = await_step,
 	await_task = await_task,
 	await_prerequisite = await_prerequisite,

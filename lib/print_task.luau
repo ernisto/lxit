@@ -12,13 +12,14 @@ local BLUE = '\27[34m'
 local RESET = '\27[0m'
 -- escaped: `lute compile` drops non-ASCII source chars
 local DOT = '\u{B7}'
-local CHECK = '\u{2713}'
 local CROSS = '\u{2717}'
+local CHECK = '\u{2713}'
 local ELLIPSIS = '\u{2026}'
 
 -- only what printing needs; task_graph nodes fit it structurally
 export type owner = { call: string, depth: number, parent: any }
-type line = { owner: owner?, header: boolean, close: boolean?, text: string? }
+-- step: the finished command this line is; context: a command re-printed above its output unless it's the line above
+type line = { owner: owner?, header: boolean, text: string?, step: string?, context: string? }
 export type step_status = 'fresh' | 'dry' | 'run'
 export type outcome = 'done' | 'failed'
 
@@ -35,15 +36,15 @@ local headers: { [owner]: boolean | 'pending' } = setmetatable({}, { __mode = 'k
 local held: { [owner]: { line } } = {}
 -- headers already on screen
 local written: { [owner]: true } = setmetatable({}, { __mode = 'k' }) :: any
--- finished tasks; a header drawn after its task finished already shows the outcome
+-- failed tasks; a header drawn after its task failed shows it
 local outcomes: { [owner]: outcome } = setmetatable({}, { __mode = 'k' }) :: any
-local drawn_final: { [owner]: true } = setmetatable({}, { __mode = 'k' }) :: any
+-- tasks with a step that ran (or would, dry) somewhere below them
+local ran: { [owner]: true } = setmetatable({}, { __mode = 'k' }) :: any
 -- errors already printed under their failed step
 local reported: { [any]: true } = {}
 
-local buffers: { [thread]: { line } } = {}
-local buffer_parent: { [thread]: thread } = {}
 local last_owner: owner?
+local last_step: string?
 
 -- describe
 local function describe(value: any): string
@@ -72,7 +73,6 @@ end
 local function header_mark(node: owner): (string, string)
 	local outcome = outcomes[node]
 	if outcome == 'failed' then return RED, CROSS end
-	if outcome == 'done' then return GREEN, CHECK end
 	if headers[node] == true then return DIM, DOT end
 	return YELLOW, '~'
 end
@@ -101,39 +101,28 @@ local function topmost_pending(owner: owner?): owner?
 	return found
 end
 
--- headers draw when the first line under them hits the screen, so a buffered branch can't print them out of order
+-- headers draw when the first line under them hits the screen (held lines wait on undecided ones)
 local function draw_header(node: owner)
 	if written[node] then return end
 	if node.parent then draw_header(node.parent) end
 
 	written[node] = true
-	if outcomes[node] then drawn_final[node] = true end
 	print(env.redact(header_text(node)))
 end
 
--- parallel branches interleave: re-print, dim blue, every header above the line that the last printed line doesn't share
-local function print_context(anchor: owner?)
+-- a line not continuing the last line's task (parallel branches interleave): every task above it again, coloured
+local function print_stack(owner: owner)
 	local chain = {}
-	local cursor = anchor
-	while cursor and not is_within(last_owner, cursor) do
+	local cursor: owner? = owner
+	while cursor do
 		table.insert(chain, 1, cursor)
 		cursor = cursor.parent
 	end
 
 	for _, node in chain do
-		local _, mark = header_mark(node)
-		print(env.redact(`{string.rep(INDENT, node.depth)}{DIM}{BLUE}{mark} {node.call} {ELLIPSIS}{RESET}`))
+		written[node] = true
+		print(env.redact(header_text(node)))
 	end
-end
-
--- the header is already on screen with a running mark, so the outcome gets its own line
-local function write_close(node: owner)
-	-- a failure already shows on its step, so the header turns red only when drawn late
-	if outcomes[node] ~= 'done' or drawn_final[node] or not written[node] then return end
-
-	print_context(node.parent)
-	print(env.redact(header_text(node)))
-	last_owner = node
 end
 
 local function write_line(line: line)
@@ -144,7 +133,7 @@ local function write_line(line: line)
 	end
 
 	local owner = line.owner
-	if line.close and owner then return write_close(owner) end
+	if line.context and owner == last_owner and line.context == last_step then return end
 
 	-- a fresh task hides its fresh children; a stale one below still draws the path to it
 	local parent = owner and owner.parent
@@ -158,51 +147,15 @@ local function write_line(line: line)
 	end
 	if line.header and anchor == owner then return end
 
-	print_context(anchor)
+	if anchor and not is_within(last_owner, anchor) then print_stack(anchor) end
 	if owner then draw_header(owner) end
 	if not line.header then print(env.redact(line.text :: string)) end
 	last_owner = owner
+	last_step = line.step
 end
 
-local function emit(line: line)
-	local buffer = buffers[coroutine.running()]
-	if buffer then return table.insert(buffer, line) end
-	write_line(line)
-end
-
--- buffers
-local function start_buffer(thread: thread, parent: thread)
-	buffers[thread] = {}
-	buffer_parent[thread] = parent
-end
-
-local function end_buffer(thread: thread)
-	local lines = buffers[thread]
-	local parent_buffer = buffers[buffer_parent[thread]]
-	buffers[thread] = nil
-	buffer_parent[thread] = nil
-
-	for _, line in lines do
-		if parent_buffer then
-			table.insert(parent_buffer, line)
-		else
-			write_line(line)
-		end
-	end
-end
-
-local function flush_buffers(thread: thread)
-	local parent = buffer_parent[thread]
-	if parent then flush_buffers(parent) end
-
-	local lines = buffers[thread]
-	if not lines then return end
-
-	for _, line in lines do
-		write_line(line)
-	end
-	table.clear(lines)
-end
+-- every line prints at once; a block (step start, result + output, text) is written without yielding, so none mix
+local emit = write_line
 
 -- print
 local function resolve(node: owner, fresh: boolean)
@@ -245,12 +198,18 @@ local function print_step(node: owner?, status: step_status, label: string)
 	end
 
 	local depth = if node then node.depth + 1 else 0
-	emit { owner = node, header = false, text = `{string.rep(INDENT, depth)}{STEP_MARKS[status]} {label}{RESET}` }
+	local text = `{string.rep(INDENT, depth)}{STEP_MARKS[status]} {label}{RESET}`
+	emit { owner = node, header = false, text = text }
 
-	-- a live step's own output (or prompt) must land after everything above it
-	if status ~= 'run' then return end
-	flush_buffers(coroutine.running())
-	resolve_ancestors(node)
+	if status == 'fresh' then return end
+	local cursor = node
+	while cursor do
+		ran[cursor] = true
+		cursor = cursor.parent
+	end
+
+	-- a started step shows at once, with every task above it
+	if status == 'run' then resolve_ancestors(node) end
 end
 
 local function print_failure(node: owner?, label: string, err: any)
@@ -261,18 +220,46 @@ local function print_failure(node: owner?, label: string, err: any)
 	end
 
 	reported[err] = true
-	flush_buffers(coroutine.running())
+end
+
+-- text inside a task's block, `levels` below its header; `\r` progress redraws keep their last frame
+local function print_output(node: owner?, text: string, levels: number)
+	local indent = string.rep(INDENT, (if node then node.depth else -1) + levels)
+	local body = text:gsub('\r\n', '\n'):gsub('\n+$', '')
+	if body == '' then return end
+
+	for _, line in body:split '\n' do
+		emit { owner = node, header = false, text = `{indent}{line:match '[^\r]*$'}{RESET}` }
+	end
+end
+
+-- a command that ran ended: under its task stack, green `✓`, or red `✗` and why
+local function print_finish(node: owner?, label: string, failure: string?)
+	local indent = string.rep(INDENT, if node then node.depth + 1 else 0)
+	local mark = if failure then `{RED}{CROSS}` else `{GREEN}{CHECK}`
+	emit { owner = node, header = false, text = `{indent}{mark} {label}{RESET}`, step = label }
+	if failure then
+		emit { owner = node, header = false, text = `{indent}{INDENT}{RED}{failure}{RESET}`, step = label }
+		reported[failure] = true
+	end
+end
+
+-- a finished command's output, later: under the stack down to that command
+local function print_result(node: owner?, label: string, output: string)
+	local indent = string.rep(INDENT, if node then node.depth + 1 else 0)
+	local text = `{indent}{DIM}{BLUE}{CROSS} {label} {ELLIPSIS}{RESET}`
+	emit { owner = node, header = false, text = text, step = label, context = label }
+	print_output(node, output, 2)
 end
 
 local function was_reported(err: any): boolean
 	return reported[err] == true
 end
 
--- nil outcome: finished without running anything (fresh, dry), keeps its mark
+-- no closing line: 'done' (did its own stale work) stays `~`; nil draws fresh unless a step below it ran
 local function print_close(node: owner, outcome: outcome?)
-	if outcome then outcomes[node] = outcome end
-	print_header(node, false)
-	if outcome then emit { owner = node, header = false, close = true } end
+	if outcome == 'failed' then outcomes[node] = outcome end
+	print_header(node, outcome == nil and not ran[node])
 end
 
 -- module
@@ -281,9 +268,9 @@ return table.freeze {
 	print_header = print_header,
 	print_close = print_close,
 	print_failure = print_failure,
+	print_output = print_output,
+	print_finish = print_finish,
+	print_result = print_result,
 	was_reported = was_reported,
 	print_step = print_step,
-	start_buffer = start_buffer,
-	end_buffer = end_buffer,
-	flush_buffers = flush_buffers,
 }

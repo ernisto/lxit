@@ -1,8 +1,10 @@
 local bin = require '@self/binary'
 local env = require './utils/env'
+local exec = require '@self/exec'
 local flags = require '@self/flags'
 local fs = require '@std/fs'
 local net = require '@std/net'
+local print_task = require '@self/print_task'
 local task = require '@lute/task'
 local task_graph = require '@self/task_graph'
 local watch = require '@self/watch'
@@ -16,6 +18,7 @@ export type cmd<A> = bin.cmd<A>
 export type task_fn = task_graph.task_fn
 type watch_job = { kind: 'watch', jobs: { job } }
 export type job = task_graph.task_job | task_graph.step_job | watch_job
+export type exec = exec.exec
 
 -- jobs
 local function new_task(fn: task_fn): (...any) -> task_graph.task_job
@@ -36,6 +39,19 @@ local function fetch(url: string, path: string): task_graph.step_job
 			fs.writeStringToFile(path, response.body)
 		end,
 	}
+end
+
+-- a command job inheriting stdio: streams its output, captures none
+local function live(job: task_graph.step_job): task_graph.step_job
+	assert(type(job) == 'table' and job.kind == 'step', 'lxit.live takes a command job')
+	local copy = table.clone(job)
+	copy.live = true
+	return table.freeze(copy)
+end
+
+-- text in the current task's block: printed with it when it finishes, secrets redacted
+local function print_text(text: string)
+	print_task.print_output(task_graph.current_node(), text, 1)
 end
 
 local function new_watch(...: job): watch_job
@@ -89,14 +105,26 @@ local function await_job(job: job): ...any
 end
 
 -- one job: its results; more: run in parallel, each one's first result
+-- execs among them are reported at the task's next lxit call or close, unless read by then
 function run(...: job): ...any
 	local jobs = packed_jobs(...)
-	if #jobs == 1 then return await_job(jobs[1]) end
-	return table.unpack(await_parallel(jobs, await_job), 1, #jobs)
+	local node = task_graph.current_node()
+	exec.report(node)
+
+	local results = if #jobs == 1
+		then table.pack(await_job(jobs[1]))
+		else table.pack(table.unpack(await_parallel(jobs, await_job), 1, #jobs))
+	exec.track(node, results)
+	-- outside a task nobody reads them later
+	if not node then exec.report(nil) end
+	return table.unpack(results, 1, results.n)
 end
 
 -- paths, plus task jobs run in parallel whose outputs (theirs and their children's) become depends; returns each job's first result
 local function depends(...: string | job): ...any
+	local node = task_graph.current_node()
+	exec.report(node)
+
 	local paths, jobs = {}, {}
 	for _, item in { ... } do
 		table.insert(if type(item) == 'string' then paths else jobs, item)
@@ -110,6 +138,7 @@ local function depends(...: string | job): ...any
 		task_graph.depends(table.unpack(made))
 		return result
 	end)
+	exec.track(node, table.pack(table.unpack(results, 1, #jobs)))
 	return table.unpack(results, 1, #jobs)
 end
 
@@ -121,6 +150,8 @@ return table.freeze {
 	depends = depends,
 	outputs = task_graph.await_outputs,
 	fetch = fetch,
+	live = live,
+	print = print_text,
 	watch = new_watch,
 	env = table.freeze { string = env.string, number = env.number, bool = env.bool, secret = env.secret },
 	flags = flags,

@@ -42,8 +42,6 @@ local function await_watch(rerun: () -> ...any)
 		changed = false
 
 		local ok, err = pcall(rerun)
-		-- fresh reruns never hit a `run` step, so nothing else flushes this branch
-		print_task.flush_buffers(coroutine.running())
 		if not ok and not print_task.was_reported(err) then print(env.redact(`{RED}{err}{RESET}`)) end
 
 		await_watch_new_paths(observer)
